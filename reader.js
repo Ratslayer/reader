@@ -1,4 +1,5 @@
 import { getDocument, PDFDataRangeTransport, TextLayer } from 'pdfjs-dist';
+import { pageCache } from './page-cache.js';
 import { WorkerMessageHandler } from 'pdfjs-dist/build/pdf.worker.mjs';
 
 // A signed, local worker implementation also runs in WebViews that restrict worker URLs.
@@ -46,6 +47,8 @@ let pdf, fingerprint, lookup = 0, selected;
 let opening = false;
 const readingTop = () => document.querySelector("header").getBoundingClientRect().bottom;
 const jobs = new Map();
+const disk = native ? pageCache(call) : null;
+let imageRevision;
 function closeLookup() {
   lookup++;
   selected = null;
@@ -93,7 +96,7 @@ async function rangeSource(path, file) {
     return bytes;
   }
   const initial = await read(0,Math.min(length,chunkSize));
-  if (initial.length===length) return {data:initial};
+  if (initial.length===length) return {data:initial,length};
   const range = new PDFDataRangeTransport(length,initial,true);
   let stopped = false;
   range.abort = () => { stopped=true; };
@@ -101,7 +104,7 @@ async function rangeSource(path, file) {
     read(begin,end).then(bytes=>{if (!stopped) range.onDataRange(begin,bytes);})
       .catch(error=>{if (!stopped) range.onFailure(error);});
   };
-  return {range,rangeChunkSize:chunkSize,disableAutoFetch:true,disableStream:true};
+  return {range,length,rangeChunkSize:chunkSize,disableAutoFetch:true,disableStream:true};
 }
 
 // Save the compact resume record separately so translation requests cannot block it.
@@ -203,9 +206,26 @@ async function render(sheet) {
     layer.className = 'textLayer';
     sheet.replaceChildren(canvas,layer);
     job.bytes = canvas.width * canvas.height * 4;
-    job.paint = page.render({canvasContext:canvas.getContext('2d'), viewport, transform:[dpr,0,0,dpr,0,0]});
+    const key = [imageRevision,sheet.dataset.page,canvas.width,canvas.height].join('-');
+    const context = canvas.getContext('2d');
+    const paint = async()=>{
+      const bitmap = disk && await disk.read(key).catch(()=>null);
+      if (bitmap) {
+        try {
+          if (jobs.get(sheet)!==job) return;
+          if (bitmap.width===canvas.width && bitmap.height===canvas.height) {
+            context.drawImage(bitmap,0,0);
+            return;
+          }
+        } finally { bitmap.close(); }
+      }
+      if (jobs.get(sheet)!==job) return;
+      job.paint = page.render({canvasContext:context,viewport,transform:[dpr,0,0,dpr,0,0]});
+      await job.paint.promise;
+      if (jobs.get(sheet)===job) disk?.store(key,canvas);
+    };
     job.layer = new TextLayer({textContentSource:page.streamTextContent(),container:layer,viewport});
-    await Promise.all([job.paint.promise,job.layer.render()]);
+    await Promise.all([paint(),job.layer.render()]);
     if (jobs.get(sheet)!==job) return;
     job.ready = true;
     sheet.dataset.scan = String(!layer.textContent.trim());
@@ -224,6 +244,9 @@ async function display(source, path) {
   });
   const next = await Promise.race([task.promise,failed]);
   const first = (await next.getPage(1)).getViewport({scale:1});
+  const revision = JSON.stringify([next.fingerprints,source.length]);
+  const digest = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(revision));
+  const revisionKey = Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
   const nextId = next.fingerprints[0];
   const mark = state.marks[nextId] || {page:1,offset:0};
   const resumePage = mark.page>1 && mark.page<=next.numPages
@@ -232,6 +255,7 @@ async function display(source, path) {
   for (const sheet of jobs.keys()) release(sheet);
   const old = pdf;
   pdf = next; fingerprint = nextId;
+  imageRevision = revisionKey;
   $('pages').replaceChildren();
   $('pages').style.setProperty('--page-ratio',first.width/first.height);
   const fragment = document.createDocumentFragment();
