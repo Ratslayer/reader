@@ -1,4 +1,4 @@
-import { getDocument, TextLayer } from 'pdfjs-dist';
+import { getDocument, PDFDataRangeTransport, TextLayer } from 'pdfjs-dist';
 import { WorkerMessageHandler } from 'pdfjs-dist/build/pdf.worker.mjs';
 
 // A signed, local worker implementation also runs in WebViews that restrict worker URLs.
@@ -72,16 +72,63 @@ window.visualViewport?.addEventListener('scroll',placePopup);
 window.addEventListener('resize',placePopup);
 $('close').onclick = closeLookup;
 $('target').onchange = () => { state.target = $('target').value; closeLookup(); persist(); };
-async function readFile(path) {
-  const size = await call('files.size',{path});
-  if (size <= 0) throw new Error('The saved PDF is empty or missing.');
-  const bytes = new Uint8Array(size);
-  for (let offset = 0; offset < size;) {
-    const chunk = atob(await call('files.read',{path,offset}));
-    if (!chunk.length) throw new Error('Could not finish reading the PDF.');
-    for (let n = 0; n < chunk.length; n++) bytes[offset++] = chunk.charCodeAt(n);
+const chunkSize = 192 * 1024;
+async function rangeSource(path, file) {
+  const length = native ? await call('files.size',{path}) : file.size;
+  if (length <= 0) throw new Error('The PDF is empty or missing.');
+  async function read(begin,end) {
+    if (!native) return new Uint8Array(await file.slice(begin,end).arrayBuffer());
+    const bytes = new Uint8Array(end-begin);
+    for (let offset=begin; offset<end;) {
+      const part = atob(await call('files.read',{path,offset}));
+      const count = Math.min(part.length,end-offset);
+      if (!count) throw new Error('Could not read the requested PDF pages.');
+      for (let i=0;i<count;i++) bytes[offset-begin+i]=part.charCodeAt(i);
+      offset+=count;
+    }
+    return bytes;
   }
-  return bytes;
+  const initial = await read(0,Math.min(length,chunkSize));
+  if (initial.length===length) return {data:initial};
+  const range = new PDFDataRangeTransport(length,initial,true);
+  let stopped = false;
+  range.abort = () => { stopped=true; };
+  range.requestDataRange = (begin,end) => {
+    read(begin,end).then(bytes=>{if (!stopped) range.onDataRange(begin,bytes);})
+      .catch(error=>{if (!stopped) range.onFailure(error);});
+  };
+  return {range,rangeChunkSize:chunkSize,disableAutoFetch:true,disableStream:true};
+}
+
+// Save the compact resume record separately so translation requests cannot block it.
+const resumePath = 'resume.json';
+let latestResume = '', writingResume;
+function saveResume(mark) {
+  if (!native || !state.path || !fingerprint || !mark) return;
+  latestResume = JSON.stringify({path:state.path,fingerprint,mark});
+  if (!writingResume) writingResume = (async()=>{
+    while (latestResume) {
+      const value = latestResume;
+      latestResume = '';
+      await call('files.write',{path:resumePath,offset:0,data:btoa(value)});
+    }
+  })().finally(()=>{writingResume=null;});
+  return writingResume;
+}
+function checkpoint() {
+  if (!pdf) return;
+  const mark=position();
+  state.marks[fingerprint]=mark;
+  saveResume(mark)?.catch(report);
+}
+async function readResume() {
+  if (await call('files.size',{path:resumePath})<=0) return;
+  const record=JSON.parse(atob(await call('files.read',{path:resumePath,offset:0})));
+  if (record.path && record.fingerprint && Number.isInteger(record.mark?.page) &&
+      Number.isFinite(record.mark.offset)) {
+    state.path=record.path;
+    state.marks[record.fingerprint]=record.mark;
+  }
 }
 function currentSheet() {
   const list = $('pages').children;
@@ -115,9 +162,12 @@ window.onscroll = () => {
   if (!mark) return;
   if (document.activeElement !== $('number')) $('number').value = mark.page;
   state.marks[fingerprint] = mark;
+  saveResume(mark)?.catch(report);
   clearTimeout(saveTimer); saveTimer = setTimeout(persist,250);
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden) persist();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden && pdf) {checkpoint();persist();}});
+
+window.addEventListener('pagehide',checkpoint);
 
 function release(sheet) {
   const job = jobs.get(sheet);
@@ -154,19 +204,27 @@ async function render(sheet) {
     sheet.dataset.scan = String(!layer.textContent.trim());
   } catch (error) { if (jobs.get(sheet)===job) report(error); }
 }
-async function display(bytes, path) {
-  const task = getDocument({data:bytes,isEvalSupported:false,useSystemFonts:true});
+async function display(source, path) {
+  const task = getDocument({...source,isEvalSupported:false,useSystemFonts:true});
   task.onPassword = update => {
     const password = window.prompt('Password for this PDF');
     if (password === null) { task.destroy(); } else update(password);
   };
-  const next = await task.promise;
+  const failed = new Promise((_, reject)=>{
+    if(source.range) source.range.onFailure = error=>{
+      report(error); reject(error); task.destroy().catch(report);
+    };
+  });
+  const next = await Promise.race([task.promise,failed]);
   const first = (await next.getPage(1)).getViewport({scale:1});
+  const nextId = next.fingerprints[0];
+  const mark = state.marks[nextId] || {page:1,offset:0};
+  const resumePage = mark.page>1 && mark.page<=next.numPages
+    ? (await next.getPage(mark.page)).getViewport({scale:1}) : null;
   closeLookup();
   for (const sheet of jobs.keys()) release(sheet);
   const old = pdf;
-  pdf = next; fingerprint = next.fingerprints[0];
-  const mark = state.marks[fingerprint] || {page:1,offset:0};
+  pdf = next; fingerprint = nextId;
   $('pages').replaceChildren();
   $('pages').style.setProperty('--page-ratio',first.width/first.height);
   const fragment = document.createDocumentFragment();
@@ -175,11 +233,14 @@ async function display(bytes, path) {
     sheet.className='sheet'; sheet.dataset.page=i;
     fragment.append(sheet);
   }
+  if (resumePage) {
+    fragment.children[mark.page-1].style.setProperty('--page-ratio',resumePage.width/resumePage.height);
+  }
   $('pages').append(fragment);
   $('navigation').hidden=false; $('number').max=pdf.numPages; $('total').textContent=pdf.numPages;
   $('number').value=mark.page; jump(mark);
   renderVisible();
-  if(path) state.path=path;
+  if(path) {state.path=path; await saveResume(mark);}
   persist(); $('status').textContent='';
   await old?.destroy();
 }
@@ -223,7 +284,7 @@ async function openFile(method, file) {
     }
     $('status').textContent='Opening PDF…';
     const previous = state.path;
-    await display(native ? await readFile(path) : new Uint8Array(await file.arrayBuffer()),path);
+    await display(await rangeSource(path,file),path);
     if(native && previous && previous!==path) await call('files.remove',{path:previous});
     return true;
   } catch(error) {
@@ -353,8 +414,9 @@ async function start() {
   $('target').value=state.target;
   if(native){
     await call('ui.navigation',{zoom:true});
+    await readResume();
     if(await openFile('files.incoming')) return;
-    if(state.path) await display(await readFile(state.path),state.path);
+    if(state.path) await display(await rangeSource(state.path),state.path);
   }
 }
 start().catch(report).finally(()=>{$('open').disabled=false;});
