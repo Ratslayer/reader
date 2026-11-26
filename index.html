@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+<title>PDF Reader</title><link rel="stylesheet" href="style.css">
+<header><button id="open">Open PDF</button><label id="navigation" hidden>Page <input id="number" type="number" min="1" inputmode="numeric"> / <span id="total"></span></label>
+<label>Translate to <select id="target"></select></label></header>
+<main id="view" aria-label="PDF pages"><div id="pages"></div></main>
+<p id="status" role="status">Open a PDF to read and tap words.</p>
+<aside id="popup" hidden aria-live="polite"><button id="close" aria-label="Close translation">×</button><strong id="word"></strong><p id="answer"></p></aside>
+<input type="file" id="file" accept="application/pdf,.pdf" hidden>
+<script type="module" src="app.js"></script></html>
