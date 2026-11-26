@@ -36,9 +36,9 @@ function persist() {
   else localStorage.setItem('pdf-reader',value);
 }
 function report(error) { $('status').textContent = error.message || String(error); }
-let pdf, fingerprint, observer, generation = 0, lookup = 0, selected;
+let pdf, fingerprint, lookup = 0, selected;
 let opening = false;
-const visible = new Set();
+const readingTop = () => document.querySelector("header").getBoundingClientRect().bottom;
 const jobs = new Map();
 function closeLookup() {
   lookup++;
@@ -62,7 +62,7 @@ async function readFile(path) {
 function currentSheet() {
   const list = $('pages').children;
   let lo = 0, hi = list.length - 1;
-  const top = $('view').getBoundingClientRect().top + 8;
+  const top = readingTop() + 8;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     if (list[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
@@ -73,19 +73,20 @@ function currentSheet() {
 function position() {
   const sheet = currentSheet();
   if (!sheet) return;
-  return {page:Number(sheet.dataset.page), offset:Math.max(0,($('view').getBoundingClientRect().top - sheet.getBoundingClientRect().top)/sheet.clientHeight)};
+  return {page:Number(sheet.dataset.page), offset:Math.max(0,(readingTop() - sheet.getBoundingClientRect().top)/sheet.clientHeight)};
 }
 function jump(mark) {
   const sheet = $('pages').children[mark.page-1];
-  if (sheet) $('view').scrollTop += sheet.getBoundingClientRect().top - $('view').getBoundingClientRect().top + mark.offset * sheet.clientHeight;
+  if (sheet) document.scrollingElement.scrollTop += sheet.getBoundingClientRect().top - readingTop() + mark.offset * sheet.clientHeight;
 }
 $('number').onchange = () => {
   const page = Math.min(pdf.numPages,Math.max(1,Math.round(Number($('number').value)||1)));
   $('number').blur(); jump({page,offset:0});
 };
 $('number').onkeydown = e => { if(e.key === 'Enter') $('number').blur(); };
-$('view').onscroll = () => {
+window.onscroll = () => {
   if (!pdf) return;
+  scheduleRender();
   const mark = position();
   if (!mark) return;
   if (document.activeElement !== $('number')) $('number').value = mark.page;
@@ -111,7 +112,7 @@ async function render(sheet) {
     if (jobs.get(sheet)!==job) return;
     const base = page.getViewport({scale:1});
     const mark = position();
-    sheet.style.aspectRatio = base.width + '/' + base.height;
+    sheet.style.setProperty('--page-ratio',base.width/base.height);
     if (mark && Number(sheet.dataset.page) < mark.page) jump(mark);
     const scale = sheet.clientWidth/base.width;
     const viewport = page.getViewport({scale});
@@ -137,40 +138,56 @@ async function display(bytes, path) {
   };
   const next = await task.promise;
   const first = (await next.getPage(1)).getViewport({scale:1});
-  closeLookup(); observer?.disconnect(); visible.clear();
+  closeLookup();
   for (const sheet of jobs.keys()) release(sheet);
   const old = pdf;
-  pdf = next; fingerprint = next.fingerprints[0]; generation++;
+  pdf = next; fingerprint = next.fingerprints[0];
   const mark = state.marks[fingerprint] || {page:1,offset:0};
   $('pages').replaceChildren();
+  $('pages').style.setProperty('--page-ratio',first.width/first.height);
   const fragment = document.createDocumentFragment();
   for (let i=1;i<=pdf.numPages;i++) {
     const sheet = document.createElement('section');
-    sheet.className='sheet'; sheet.dataset.page=i; sheet.style.aspectRatio=first.width+'/'+first.height;
+    sheet.className='sheet'; sheet.dataset.page=i;
     fragment.append(sheet);
   }
   $('pages').append(fragment);
   $('navigation').hidden=false; $('number').max=pdf.numPages; $('total').textContent=pdf.numPages;
   $('number').value=mark.page; jump(mark);
-  const version = generation;
-  observer = new IntersectionObserver(entries=>{
-    if(version!==generation) return;
-    for(const {target,isIntersecting} of entries) {
-      if (isIntersecting) {visible.add(target); render(target);}
-      else {visible.delete(target); release(target);}
-    }
-  },{root:$('view'),rootMargin:'65% 0px'});
-  for(const sheet of $('pages').children) observer.observe(sheet);
+  renderVisible();
   if(path) state.path=path;
   persist(); $('status').textContent='';
   await old?.destroy();
 }
+// Paint immediately on open. Native WebViews can defer observer notifications.
+function renderVisible() {
+  const first = currentSheet();
+  if (!first || !first.clientWidth) return;
+  const wanted = new Set([first]);
+  if (first.previousElementSibling) wanted.add(first.previousElementSibling);
+  let sheet = first;
+  while (sheet.nextElementSibling && sheet.getBoundingClientRect().bottom < window.innerHeight) {
+    sheet = sheet.nextElementSibling;
+    wanted.add(sheet);
+  }
+  if (sheet.nextElementSibling) wanted.add(sheet.nextElementSibling);
+  for (const active of jobs.keys()) if (!wanted.has(active)) release(active);
+  for (const active of wanted) render(active);
+}
+let frame = 0;
+function scheduleRender() {
+  if (frame) return;
+  frame = requestAnimationFrame(() => { frame = 0; renderVisible(); });
+}
 let viewWidth = 0;
 new ResizeObserver(([entry])=>{
-  if (entry.contentRect.width === viewWidth) return;
-  viewWidth = entry.contentRect.width;
-  for (const sheet of visible) {release(sheet);render(sheet);}
+  const width = entry.contentRect.width;
+  if (width === viewWidth) return;
+  viewWidth = width;
+  for (const sheet of jobs.keys()) release(sheet);
+  scheduleRender();
 }).observe($('view'));
+window.addEventListener('resize',scheduleRender);
 async function openFile(method, file) {
   if(opening) return;
   opening=true; $('open').disabled=true;
