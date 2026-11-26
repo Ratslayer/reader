@@ -74,13 +74,17 @@ $('close').onclick = closeLookup;
 $('target').onchange = () => { state.target = $('target').value; closeLookup(); persist(); };
 const chunkSize = 192 * 1024;
 async function rangeSource(path, file) {
-  const length = native ? await call('files.size',{path}) : file.size;
+  const handle = path?.startsWith('original:') ? path.slice(9) : null;
+  const length = handle ? await call('files.linkSize',{handle})
+    : native ? await call('files.size',{path}) : file.size;
   if (length <= 0) throw new Error('The PDF is empty or missing.');
   async function read(begin,end) {
     if (!native) return new Uint8Array(await file.slice(begin,end).arrayBuffer());
     const bytes = new Uint8Array(end-begin);
     for (let offset=begin; offset<end;) {
-      const part = atob(await call('files.read',{path,offset}));
+      const encoded = handle ? await call('files.linkRead',{handle,offset,length:Math.min(chunkSize,end-offset)})
+        : await call('files.read',{path,offset});
+      const part = atob(encoded);
       const count = Math.min(part.length,end-offset);
       if (!count) throw new Error('Could not read the requested PDF pages.');
       for (let i=0;i<count;i++) bytes[offset-begin+i]=part.charCodeAt(i);
@@ -192,15 +196,18 @@ async function render(sheet) {
     const viewport = page.getViewport({scale});
     sheet.style.setProperty('--scale-factor',scale);
     const canvas = document.createElement('canvas');
-    const dpr = Math.min(3,window.devicePixelRatio || 1,Math.sqrt(4000000/(viewport.width*viewport.height)));
+    const dpr = Math.min(3,window.devicePixelRatio || 1,Math.sqrt(2400000/(viewport.width*viewport.height)));
     canvas.width = Math.max(1,Math.floor(viewport.width*dpr));
     canvas.height = Math.max(1,Math.floor(viewport.height*dpr));
     const layer = document.createElement('div');
     layer.className = 'textLayer';
     sheet.replaceChildren(canvas,layer);
+    job.bytes = canvas.width * canvas.height * 4;
     job.paint = page.render({canvasContext:canvas.getContext('2d'), viewport, transform:[dpr,0,0,dpr,0,0]});
     job.layer = new TextLayer({textContentSource:page.streamTextContent(),container:layer,viewport});
     await Promise.all([job.paint.promise,job.layer.render()]);
+    if (jobs.get(sheet)!==job) return;
+    job.ready = true;
     sheet.dataset.scan = String(!layer.textContent.trim());
   } catch (error) { if (jobs.get(sheet)===job) report(error); }
 }
@@ -256,8 +263,21 @@ function renderVisible() {
     wanted.add(sheet);
   }
   if (sheet.nextElementSibling) wanted.add(sheet.nextElementSibling);
-  for (const active of jobs.keys()) if (!wanted.has(active)) release(active);
-  for (const active of wanted) render(active);
+  // Keep the actual canvas and text layer together so revisits also preserve tap targets.
+  for (const [active,job] of jobs) if (!wanted.has(active) && !job.ready) release(active);
+  for (const active of wanted) {
+    const job = jobs.get(active);
+    if (job) { jobs.delete(active); jobs.set(active,job); }
+    else render(active);
+  }
+  let bytes = 0;
+  for (const job of jobs.values()) bytes += job.bytes ?? 2400000 * 4;
+  for (const [active,job] of jobs) {
+    if (jobs.size <= 16 && bytes <= 112 * 1024 * 1024) break;
+    if (wanted.has(active)) continue;
+    bytes -= job.bytes ?? 2400000 * 4;
+    release(active);
+  }
 }
 let frame = 0;
 function scheduleRender() {
@@ -273,6 +293,10 @@ new ResizeObserver(([entry])=>{
   scheduleRender();
 }).observe($('view'));
 window.addEventListener('resize',scheduleRender);
+function forgetSource(path) {
+  return path.startsWith('original:') ? call('files.unlink',{handle:path.slice(9)})
+    : call('files.remove',{path});
+}
 async function openFile(method, file) {
   if(opening) return;
   opening=true; $('open').disabled=true;
@@ -280,15 +304,17 @@ async function openFile(method, file) {
   try {
     if (native) {
       path = 'documents/' + crypto.randomUUID() + '.pdf';
-      if (!await call(method,{path,mime:'application/pdf'})) return false;
+      const source = await call(method,{path,mime:'application/pdf',preferOriginal:true});
+      if (!source) return false;
+      if (source.handle) path='original:'+source.handle;
     }
     $('status').textContent='Opening PDF…';
     const previous = state.path;
     await display(await rangeSource(path,file),path);
-    if(native && previous && previous!==path) await call('files.remove',{path:previous});
+    if(native && previous && previous!==path) await forgetSource(previous);
     return true;
   } catch(error) {
-    if(path && path!==state.path) await call('files.remove',{path}).catch(()=>{});
+    if(path && path!==state.path) await forgetSource(path).catch(()=>{});
     throw error;
   } finally {opening=false;$('open').disabled=false;}
 }

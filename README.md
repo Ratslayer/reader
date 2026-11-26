@@ -5,3 +5,5 @@ Open a PDF from the tool or choose **AI Pages** in Android Files. The PDF keeps 
 Requires AI Pages 0.3.1 or newer and a current Android System WebView. The Android file bridge accepts documents up to 64 MiB. Image-only pages display normally and need a selectable OCR text layer for word lookup. Live lookup uses the signed-in AI Pages fast-text profile.
 
 Run `npm ci && npm run build` and serve `dist/` over localhost to preview with a browser file picker. Translation and automatic file reopening use the Android bridge.
+
+On AI Pages 0.3.2+, seekable Android documents open directly from their provider. Open a local PDF using the in-reader picker to retain read access across restarts. If a file manager grants temporary access or the document moves, select it again to resume. Previously imported files, older APKs and sequential-only providers use private copies. A bounded in-memory cache retains recent rendered pages and their selectable text while the document is open.
